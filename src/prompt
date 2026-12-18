@@ -1,0 +1,1355 @@
+# UniCraft – Complete Code Fix, Supabase Integration & Development Handover
+
+I am developing **UniCraft**, a centralized handmade-products e-commerce website using React, TypeScript, Vite, and Supabase.
+
+I want you to continue working on my existing project from its current state. Do not start from scratch, unnecessarily repeat completed work, or redesign the website.
+
+This document describes the current project, completed work, database structure, important business decisions, known issues, and remaining development priorities.
+
+**Read the entire handover before changing any code or database objects.**
+
+---
+
+# 1. Main Objective
+
+Build a fully functional UniCraft website connected to Supabase, with:
+
+- Real Supabase authentication.
+- Secure role-based access.
+- Customer, artist, and admin accounts.
+- Artist application and approval workflow.
+- Automatic artist profile publishing after approval.
+- Admin-controlled maker publishing and unpublishing.
+- An admin-managed centralized online shop.
+- Real database integration.
+- A read-only artist dashboard.
+- Proper session handling and logout.
+- Secure customer cart, wishlist, orders, and checkout.
+- Real product, order, earnings, and payout information.
+
+Continue from the existing project. Do not rebuild completed features unnecessarily.
+
+---
+
+# 2. Project Information
+
+- Project: UniCraft
+- Framework: React + TypeScript + Vite
+- Backend: Supabase
+- Database: Supabase PostgreSQL
+- Authentication: Supabase Auth
+- Main project folder: `D:\Projects\UNICRAFT-main\UNICRAFT`
+- GitHub repository: https://github.com/arifat02/UNICRAFT
+- Main branch: `main`
+- Development server: Previously configured for `http://localhost:3000`; check the current Vite configuration before assuming the port.
+
+I use PowerShell on Windows.
+
+Use these commands:
+
+```powershell
+npm.cmd run build
+npm.cmd run dev
+```
+
+I use `npm.cmd` because PowerShell blocks the `npm.ps1` execution policy.
+
+Never ask me to expose actual API keys, passwords, or service-role credentials.
+
+---
+
+# 3. UniCraft Business Model – Critical
+
+UniCraft is **one centralized online handmade-products shop**, NOT a traditional self-service multi-vendor marketplace.
+
+Business model:
+
+- UniCraft sells its own handmade products.
+- UniCraft also sells products made by collaborating artists.
+- Customers purchase everything directly from UniCraft.
+- Artists do not independently operate shops.
+- Artists submit applications to collaborate with UniCraft.
+- UniCraft reviews and approves or rejects applications.
+- UniCraft manages artist accounts and artist profiles.
+- UniCraft creates and manages all product listings.
+- UniCraft controls product prices, stock, inventory, orders, customers, and delivery.
+- UniCraft calculates artist earnings and manages payouts.
+
+Artists have a **read-only dashboard**.
+
+Artists must NOT be allowed to:
+
+- Add products.
+- Edit products.
+- Change product prices.
+- Update stock.
+- Manage orders.
+- Manage their own shop.
+- Independently publish product listings.
+
+For products:
+
+- `artist_id` identifies the collaborating artist.
+- `artist_id = NULL` means the product belongs to UniCraft.
+
+Prices must be displayed in Bangladeshi Taka:
+
+```tsx
+৳
+```
+
+**Never reintroduce self-service seller or marketplace functionality.**
+
+Artists and creators refer to the same people. They are not separate account types.
+
+---
+
+# 4. Project Structure and Technical Details
+
+Existing stack:
+
+- React 18
+- TypeScript
+- Vite 6.4.6
+- Supabase JS client (`@supabase/supabase-js`)
+- Lucide React icons
+
+The project uses separate components and files.
+
+Important existing files include:
+
+```text
+src/
+  App.tsx
+  lib/
+    supabase.ts
+  hooks/
+    useAuth.ts
+  components/
+    auth/
+      AuthModal.tsx
+      PasswordRecoveryModal.tsx
+    artist/
+      ArtistApplicationView.tsx
+      ArtistDashboard.tsx
+    admin/
+      AdminView.tsx
+      ProductManagement.tsx
+      OrderManagement.tsx
+      MakerManagement.tsx
+    product/
+      CheckoutModal.tsx
+      CartDrawer.tsx
+      ProductModal.tsx
+```
+
+Check the actual current folder structure before adding or moving files.
+
+**Important:** `MakerManagement.tsx` was created during the latest development session. Verify that the file has been saved in the project and that `AdminView.tsx` imports it correctly.
+
+Keep code organized into separate components. Do not put everything into `App.tsx`.
+
+---
+
+# 5. Supabase Connection – Completed
+
+- Supabase project created and connected.
+- `@supabase/supabase-js` installed.
+- `src/lib/supabase.ts` created.
+- `.env.local` configured.
+- `.env.local` included in `.gitignore`.
+- Supabase connection successfully tested.
+
+Environment variables:
+
+```env
+VITE_SUPABASE_URL=your_supabase_project_url
+VITE_SUPABASE_PUBLISHABLE_KEY=your_publishable_key
+```
+
+Never request the actual values.
+
+---
+
+# 6. Database Setup – Completed Initial Setup, Security Review Ongoing
+
+The database contains 29 tables:
+
+1. admin_audit_logs
+2. artist_applications
+3. artist_earnings
+4. artist_payouts
+5. artist_profiles
+6. cart_items
+7. carts
+8. contact_messages
+9. coupon_redemptions
+10. coupons
+11. customer_addresses
+12. event_registrations
+13. events
+14. inventory_movements
+15. newsletter_subscribers
+16. notifications
+17. order_items
+18. order_status_history
+19. orders
+20. payment_transactions
+21. product_categories
+22. product_images
+23. product_reviews
+24. profiles
+25. return_requests
+26. shipments
+27. shipping_methods
+28. wishlist_items
+29. products
+
+All 29 tables have RLS enabled.
+
+The initial database SQL setup has been executed.
+
+The duplicate INSERT policy on `artist_applications` was removed.
+
+There are two SQL-related project files:
+
+- `src/database`
+- `src/sql.txt`
+
+Both contain approximately 1,428 lines. Check whether they contain duplicate SQL later, but do not delete or modify either without reviewing their contents.
+
+Do not assume every database policy, trigger, function, grant, or workflow is completely secure.
+
+Inspect actual schema and existing code before modifying anything.
+
+---
+
+# 7. Existing Accounts and Roles
+
+The `profiles` table currently contains:
+
+- Two admin accounts.
+- One test artist account.
+- No additional customer account confirmed.
+
+The test artist was created by promoting an existing customer account.
+
+The test artist has:
+
+```text
+profiles.role = artist
+```
+
+The test artist's `artist_profiles` record exists.
+
+An earlier test artist profile was created with:
+
+- Display name: Test Artist
+- Specialty: Handmade Crafts
+- Location: Dhaka, Bangladesh
+- Bio: A collaborating artist at UniCraft.
+- Commission: 10%
+- Published: true
+- `application_id = NULL`
+
+There is also a separate maker profile created during the December 18 maker-directory testing:
+
+```text
+display_name = ifratt
+user_id = e5e89be2-d293-4f09-b509-7a422321082b
+is_published = true
+```
+
+This profile was initially unpublished and was manually published using SQL for testing.
+
+Do not confuse the test artist account and the `ifratt` maker profile.
+
+Do not create another admin account or another test artist account unnecessarily.
+
+The actual Supabase Auth accounts already exist. Never ask for passwords.
+
+---
+
+# 8. Authentication Implementation – Partially Completed
+
+The `AuthModal` component uses Supabase authentication.
+
+Its props are:
+
+```tsx
+{
+  onClose: () => void;
+  onAuthenticated: (userId: string) => Promise<void>;
+}
+```
+
+Login uses:
+
+```tsx
+supabase.auth.signInWithPassword({
+  email,
+  password,
+});
+```
+
+The parent component fetches the user's role from `profiles` and navigates based on the role:
+
+- `admin` → Admin dashboard
+- `artist` → Artist dashboard
+- `customer` → Home page
+
+The previous TypeScript error involving old `AuthModal` props (`role`, `setRole`, `onContinue`) has been fixed.
+
+The `useAuth.ts` hook has been implemented with:
+
+- `supabase.auth.getSession()`
+- `supabase.auth.onAuthStateChange()`
+- Role retrieval from `profiles`
+- Session initialization
+- Logout
+- Password recovery state
+- Authentication loading state
+- Request tracking to avoid outdated role responses
+
+The application successfully authenticated the test artist and displayed the Artist Dashboard.
+
+However, not every authentication edge case has been verified.
+
+Remaining checks:
+
+- Session restoration after refresh.
+- Missing or invalid profiles.
+- Unauthorized navigation.
+- Logout.
+- Password recovery.
+- Admin authentication.
+
+Do not automatically replace authentication files. Inspect their current contents first.
+
+---
+
+# 9. Artist Dashboard – Major Progress Completed
+
+The Artist Dashboard is connected to Supabase and has been successfully tested using the test artist account.
+
+Verified functionality:
+
+- Artist login works.
+- Artist role is retrieved from `profiles`.
+- Artist profile is retrieved from `artist_profiles`.
+- Dashboard displays the real profile name.
+- Specialty and location display correctly.
+- Products are retrieved from Supabase.
+- Product price, stock, and listing status display correctly.
+- Empty states display when no records exist.
+- Dashboard is designed to be read-only.
+
+Dashboard sections:
+
+- Active products
+- Units sold
+- Total net earnings
+- Available earnings
+- Assigned products
+- Recent sales
+- Earnings history
+- Payout history
+- Artist profile
+
+### Test Product
+
+A real test product was inserted into Supabase:
+
+| Field | Value |
+|---|---|
+| Product name | Handmade Clay Vase |
+| Slug | handmade-clay-vase |
+| Price | ৳850 |
+| Stock | 5 |
+| Status | active |
+| Assigned artist | Test Artist |
+
+The product was successfully retrieved and displayed in the Artist Dashboard.
+
+This is test data, not a final production listing.
+
+### Current Empty States
+
+No real sales, earnings, or payout records have been created for the test artist.
+
+Therefore, the dashboard displays zero values for:
+
+- Units sold
+- Total net earnings
+- Available earnings
+- Recent sales
+- Earnings history
+- Payout history
+
+Do not insert fabricated sales or earnings and present them as real business data.
+
+### Remaining Checks
+
+- Verify sales queries using legitimate sales records.
+- Verify earnings calculations against actual records.
+- Verify payout history.
+- Verify missing profile and empty-state handling.
+- Verify role protection through direct navigation.
+- Verify that artists cannot modify products through the application.
+- Preserve the existing UI and CSS.
+- Keep the dashboard read-only.
+
+Do not unnecessarily rebuild the Artist Dashboard.
+
+---
+
+# 10. Artist Application and Approval Workflow – Important Recent Update
+
+The Admin Dashboard already has an artist application review workflow.
+
+The `artist_applications` table contains applicant information and statuses:
+
+- `pending`
+- `approved`
+- `rejected`
+
+The Admin Dashboard retrieves applications from Supabase.
+
+The admin can:
+
+- View submitted applications.
+- Open application details.
+- See applicant information.
+- See application status.
+- Approve applications.
+- Reject applications.
+- Refresh the application list.
+
+The existing approval and rejection actions use Supabase RPC functions.
+
+### Existing approval function
+
+The following function exists:
+
+```sql
+public.approve_artist_application(p_application_id uuid)
+```
+
+It is a PostgreSQL function with:
+
+```sql
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+```
+
+It contains important security checks:
+
+1. Only admins can approve applications.
+2. It locks the application row.
+3. It checks that the application exists.
+4. It checks that the application is still pending.
+5. It checks that the application is linked to a user account.
+6. It verifies that the applicant currently has a customer role.
+7. It changes the profile role from customer to artist.
+8. It creates or updates the artist profile.
+9. It marks the application as approved.
+
+### December 18 update: Automatic publishing
+
+We discovered that the original approval function created artist profiles but did not publish them.
+
+The function was updated successfully.
+
+The new function now includes:
+
+```sql
+INSERT INTO public.artist_profiles (
+  user_id,
+  application_id,
+  display_name,
+  specialty,
+  bio,
+  portfolio_url,
+  is_published
+)
+VALUES (
+  v_application.user_id,
+  v_application.id,
+  v_application.full_name,
+  v_application.specialty,
+  v_application.bio,
+  v_application.portfolio_url,
+  true
+)
+```
+
+It also includes:
+
+```sql
+ON CONFLICT (user_id)
+DO UPDATE SET
+  application_id = EXCLUDED.application_id,
+  display_name = EXCLUDED.display_name,
+  specialty = EXCLUDED.specialty,
+  bio = EXCLUDED.bio,
+  portfolio_url = EXCLUDED.portfolio_url,
+  is_published = true,
+  updated_at = now();
+```
+
+The SQL replacement was executed successfully in Supabase.
+
+Result:
+
+```text
+Success. No rows returned
+```
+
+### Current approval behavior
+
+When an admin approves a pending application:
+
+- Customer role becomes `artist`.
+- Artist profile is created or updated.
+- `is_published` becomes `true`.
+- Application status becomes `approved`.
+
+The existing Admin Dashboard button text was recommended to change from:
+
+```text
+Approve application
+```
+
+to:
+
+```text
+Approve & Publish
+```
+
+Verify whether this small text change has already been saved.
+
+**Important:** This function assumes the applicant already has an existing customer Auth account. It does not create or invite a new Supabase Auth user. Do not claim that automatic account invitation has been implemented.
+
+### Rejection workflow
+
+The Admin Dashboard uses:
+
+```tsx
+supabase.rpc('reject_artist_application', {
+  p_application_id: application.id,
+});
+```
+
+The existing rejection function must be inspected before changing its behavior.
+
+---
+
+# 11. Maker Directory – Completed Initial Integration
+
+The public maker directory was connected to Supabase.
+
+The `App.tsx` file contains:
+
+- `Creator` type.
+- `creators` state.
+- `creatorsLoading` state.
+- A Supabase loader for published artist profiles.
+- Active product counts grouped by artist.
+- `openCreator` function.
+- Creator navigation.
+
+The customer-facing maker directory only displays profiles with:
+
+```tsx
+.eq('is_published', true)
+```
+
+The relationship between makers and products is:
+
+```text
+artist_profiles.user_id = products.artist_id
+```
+
+The directory loads:
+
+- `user_id`
+- `display_name`
+- `location`
+- `specialty`
+- `bio`
+- `avatar_url`
+- `cover_image_url`
+- `is_published`
+
+It also counts active products assigned to each maker.
+
+The Home page and Creators page receive:
+
+```tsx
+creators={creators}
+creatorsLoading={creatorsLoading}
+```
+
+The following views were updated:
+
+- `HomeView`
+- `CreatorsView`
+- `CreatorView`
+
+The Home page includes maker loading and empty states.
+
+The Creators page includes maker loading and empty states.
+
+The maker profile page opens when a maker card is clicked.
+
+### December 18 test result
+
+Initially, the public directory displayed:
+
+```text
+0 studios
+No makers have been published yet
+```
+
+We checked Supabase and found one profile:
+
+```text
+user_id: e5e89be2-d293-4f09-b509-7a422321082b
+display_name: ifratt
+is_published: false
+```
+
+We manually changed its publication status using:
+
+```sql
+UPDATE public.artist_profiles
+SET is_published = true
+WHERE user_id = 'e5e89be2-d293-4f09-b509-7a422321082b';
+```
+
+The result was verified:
+
+```text
+is_published = true
+```
+
+The public directory code was compiling successfully.
+
+The actual appearance of the maker after the refresh should be verified.
+
+---
+
+# 12. Maker Management – New Admin Component Added
+
+This is one of the newest updates from December 18.
+
+A separate Admin Dashboard component was created:
+
+```text
+src/components/admin/MakerManagement.tsx
+```
+
+Its purpose is to allow admins to control which artist profiles are publicly visible.
+
+### Intended functionality
+
+- Load all artist profiles from Supabase.
+- Display maker name.
+- Display specialty.
+- Display location.
+- Display publication status.
+- Publish an unpublished maker.
+- Unpublish a published maker.
+- Refresh the maker list.
+- Ask for confirmation before changing publication status.
+- Show loading and error states.
+
+### Component implementation
+
+The component uses:
+
+```tsx
+supabase
+  .from('artist_profiles')
+  .select(
+    'user_id, display_name, specialty, location, is_published'
+  )
+  .order('created_at', { ascending: false });
+```
+
+For publication changes:
+
+```tsx
+supabase
+  .from('artist_profiles')
+  .update({
+    is_published: nextStatus,
+    updated_at: new Date().toISOString(),
+  })
+  .eq('user_id', maker.user_id);
+```
+
+The component is designed to be separate from `AdminView.tsx`.
+
+### AdminView integration
+
+The following import was added:
+
+```tsx
+import MakerManagement from './MakerManagement';
+```
+
+The component should be rendered before product and order management:
+
+```tsx
+{/* Maker management */}
+<MakerManagement />
+
+{/* Centralized product management */}
+<ProductManagement />
+<OrderManagement />
+```
+
+Verify that these changes are saved in the actual project.
+
+### Expected Admin functionality
+
+| Maker status | Admin action |
+|---|---|
+| Published | Unpublish |
+| Unpublished | Publish |
+
+Publishing makes the profile visible in the public maker directory.
+
+Unpublishing hides it without deleting the artist profile or changing the artist's account role.
+
+**Important:** Publishing and unpublishing are separate from application approval. An approved artist can remain an artist even if their public profile is later unpublished.
+
+The existing approval RPC automatically publishes newly approved makers.
+
+The new Maker Management component allows admins to control publication afterward.
+
+---
+
+# 13. Artist Profile Database Schema – Verified
+
+We inspected the actual `artist_profiles` columns.
+
+The schema is:
+
+| Column | Type |
+|---|---|
+| user_id | uuid |
+| application_id | uuid |
+| display_name | text |
+| location | text |
+| specialty | text |
+| bio | text |
+| avatar_url | text |
+| cover_image_url | text |
+| portfolio_url | text |
+| commission_percent | numeric |
+| is_published | boolean |
+| created_at | timestamp with time zone |
+| updated_at | timestamp with time zone |
+
+Do not invent columns.
+
+Use the exact existing schema.
+
+---
+
+# 14. Artist Profile RLS Policies – Verified December 18
+
+We inspected the actual policies on `public.artist_profiles`.
+
+The result contained three policies:
+
+### 1. Admins can manage artist profiles
+
+- Command: ALL
+- Role: authenticated
+- USING: `is_admin()`
+- WITH CHECK: `is_admin()`
+
+### 2. Artists can view their own artist profile
+
+- Command: SELECT
+- Role: authenticated
+- USING: `user_id = auth.uid()`
+
+### 3. Public can view published artist profiles
+
+- Command: SELECT
+- Roles: anon, authenticated
+- USING: `is_published = true`
+
+### Security conclusion
+
+These policies are already suitable for the current Maker Management implementation.
+
+Admins can manage artist profiles.
+
+Artists can view their own profile.
+
+The public can view only published artist profiles.
+
+**No RLS policy changes were made during this inspection.**
+
+Do not add duplicate policies or change these policies unnecessarily.
+
+If an update fails, inspect the actual Supabase error and current user permissions before changing the database.
+
+---
+
+# 15. Admin Dashboard – Current Structure
+
+The existing file is:
+
+```text
+src/components/admin/AdminView.tsx
+```
+
+It currently includes:
+
+- Dashboard statistics.
+- Artist applications.
+- Application detail modal.
+- Application approval.
+- Application rejection.
+- ProductManagement.
+- OrderManagement.
+- Platform checklist.
+
+Recent additions:
+
+- MakerManagement component import.
+- MakerManagement rendering.
+
+### Current Admin Dashboard statistics
+
+The dashboard queries:
+
+- Registered creators from `profiles`.
+- Product listings from `products`.
+- Total orders from `orders`.
+- Pending applications from `artist_applications`.
+
+The current application approval action uses:
+
+```tsx
+const functionName =
+  action === 'approve'
+    ? 'approve_artist_application'
+    : 'reject_artist_application';
+
+const { error } = await supabase.rpc(functionName, {
+  p_application_id: application.id,
+});
+```
+
+Do not unnecessarily rewrite this component.
+
+### Existing imports
+
+The Admin Dashboard uses:
+
+- OrderManagement
+- ProductManagement
+- MakerManagement
+- Supabase
+- React hooks
+- Lucide icons
+
+Preserve the existing component structure and styles.
+
+---
+
+# 16. Product RLS Security Review – Initial Inspection Completed
+
+We inspected the existing RLS policies on `public.products`.
+
+The policies were:
+
+### 1. Admins can manage products
+
+- Command: ALL
+- Role: authenticated
+- USING: `is_admin()`
+- WITH CHECK: `is_admin()`
+
+### 2. Artists can view their assigned products
+
+- Command: SELECT
+- Role: authenticated
+- USING: `artist_id = auth.uid()`
+
+### 3. Public can view active products
+
+- Command: SELECT
+- Roles: anon, authenticated
+- USING: `status = 'active'`
+
+No artist-specific INSERT, UPDATE, or DELETE policy exists.
+
+### Table-level privilege inspection
+
+The authenticated role has:
+
+- SELECT
+- INSERT
+- UPDATE
+- DELETE
+- REFERENCES
+- TRIGGER
+- TRUNCATE
+
+The anon role also has SELECT and several other listed privileges, including REFERENCES, TRIGGER, and TRUNCATE.
+
+The postgres role has all listed privileges with grant option.
+
+The service_role has REFERENCES, TRIGGER, and TRUNCATE in the inspected result.
+
+We confirmed:
+
+```text
+can_select = true
+can_insert = true
+can_update = true
+can_delete = true
+```
+
+for the authenticated role.
+
+The `is_admin()` function exists and uses:
+
+```text
+SECURITY DEFINER
+```
+
+There is currently no `supabase/functions` folder in the project.
+
+### Important security conclusion
+
+The current product RLS policies do not allow artists to insert, update, or delete products.
+
+However, authenticated users have broad table-level write privileges.
+
+RLS currently provides row-level restrictions, but table-level privileges should be reviewed and tightened as part of a future secure admin architecture.
+
+**No GRANT or REVOKE changes have been made.**
+
+Do not blindly revoke authenticated write privileges because the existing browser-based Admin Dashboard may depend on them.
+
+Do not claim all product security is fully hardened.
+
+Later, design a secure admin product-management architecture that preserves admin functionality while restricting ordinary authenticated users.
+
+Potentially use Supabase Edge Functions or another trusted server-side approach for privileged operations.
+
+Never expose a service-role key in frontend code.
+
+---
+
+# 17. Admin Password Recovery Issue
+
+The existing admin account has not yet had its password successfully set.
+
+The password recovery email was not delivered.
+
+Supabase Auth logs showed:
+
+```text
+Email rate limit exceeded
+```
+
+A previous recovery link returned:
+
+```text
+error=access_denied
+error_code=otp_expired
+error_description=Email link is invalid or has expired
+```
+
+Remaining steps:
+
+1. Allow the Supabase email rate limit to reset.
+2. Check Authentication → URL Configuration.
+3. Confirm the redirect URL includes:
+
+```text
+http://localhost:3000/**
+```
+
+4. Request one fresh recovery email.
+5. Use the newest link only.
+6. If necessary, configure custom SMTP through Resend.
+
+Do not repeatedly send recovery emails.
+
+Do not ask for passwords.
+
+Do not create another admin account unnecessarily.
+
+Check the current Vite port before modifying redirect configuration.
+
+---
+
+# 18. Existing Website Functionality to Preserve
+
+Keep the existing:
+
+- Homepage
+- Shop page
+- Product cards
+- Product details modal
+- Shopping cart
+- Quantity controls
+- Wishlist
+- Search and filtering
+- Category navigation
+- Creator directory
+- Creator profiles
+- Our Story page
+- Events page
+- Artist application page
+- Footer
+- Newsletter
+- Checkout interface
+
+Existing seed product and creator data can remain temporarily as frontend demo content until real product integration is completed.
+
+Clearly distinguish demo content from real database data.
+
+The checkout is currently a demo.
+
+Do not claim real orders or payments are processed until a secure backend checkout workflow is implemented.
+
+---
+
+# 19. Code Organization and Architecture Rules
+
+Keep the application separated into dedicated files and components.
+
+I specifically prefer separate files rather than putting everything inside `App.tsx`.
+
+Preserve the existing component structure.
+
+Avoid:
+
+- Duplicated authentication logic.
+- Duplicate default exports.
+- Unnecessary state.
+- Unused imports.
+- Unnecessary `any`.
+- Repeated database queries.
+- Large unnecessary rewrites.
+- Invented database columns.
+- Invented policies.
+- Fake data presented as real business data.
+
+Preserve existing CSS class names wherever possible.
+
+Do not expose service-role keys in frontend code.
+
+Do not trust browser-supplied prices or order totals.
+
+Do not silently change the existing database schema.
+
+---
+
+# 20. Preserve the Existing Design
+
+This is extremely important.
+
+Do not redesign UniCraft.
+
+Preserve:
+
+- Existing layout.
+- Existing colors and palette.
+- Existing typography.
+- Existing images.
+- Existing animations.
+- Existing spacing.
+- Existing responsive behavior.
+- Existing visual identity.
+- Existing CSS classes.
+
+UniCraft has a local handmade aesthetic.
+
+Do not replace the design with a generic marketplace template.
+
+Only change the UI when required to support functionality or correct an actual problem.
+
+---
+
+# 21. Latest Build Verification – December 18, 2026
+
+The project successfully built after the latest maker-directory changes.
+
+The exact terminal output was:
+
+```text
+> unicraft-marketplace@1.0.0 build
+> tsc -b && vite build
+
+vite v6.4.6 building for production...
+✓ 1632 modules transformed.
+dist/index.html                   0.96 kB │ gzip:   0.52 kB
+dist/assets/index-BCmqcV15.css   47.36 kB │ gzip:  10.05 kB
+dist/assets/index-DW8Mp8B9.js   484.27 kB │ gzip: 133.97 kB
+✓ built in 3.76s
+```
+
+This confirms that the maker-directory integration compiled successfully.
+
+The latest MakerManagement component was provided and intended to be added afterward. Its saved state and build status must be verified before claiming the entire latest version builds successfully.
+
+After every major code change, run:
+
+```powershell
+npm.cmd run build
+```
+
+Do not claim a feature works until it has been tested in the browser and, where applicable, verified in Supabase.
+
+---
+
+# 22. GitHub Status
+
+Repository:
+
+https://github.com/arifat02/UNICRAFT
+
+Latest previously confirmed commit:
+
+```text
+ff977f8
+Fix Supabase authentication and database integration
+```
+
+The push succeeded at that time.
+
+The Artist Dashboard, maker directory, approval RPC, and Maker Management work performed afterward must be checked against Git before claiming those changes have been committed or pushed.
+
+Do not push unverified changes automatically.
+
+---
+
+# 23. Remaining Development Priorities
+
+Continue in this order.
+
+### Priority 1: Verify latest Admin and Maker Management work
+
+- Verify `MakerManagement.tsx` exists.
+- Verify `AdminView.tsx` imports and renders it.
+- Run a fresh build.
+- Log in as an admin.
+- Verify that maker profiles load.
+- Test Publish.
+- Test Unpublish.
+- Verify the public maker directory reflects the changes.
+- Verify that unpublished profiles are not publicly visible.
+
+### Priority 2: Verify authentication and session persistence
+
+Review:
+
+- `src/hooks/useAuth.ts`
+- `src/App.tsx`
+- `src/components/auth/AuthModal.tsx`
+- `src/components/auth/PasswordRecoveryModal.tsx`
+
+Test:
+
+1. Refresh while signed in as an artist.
+2. Verify the artist session is restored.
+3. Try accessing Admin Dashboard as an artist.
+4. Verify unauthorized access is blocked.
+5. Test logout.
+6. Test login as an admin after password recovery is resolved.
+
+### Priority 3: Verify secure role-based dashboard access
+
+- Admin dashboard only for admins.
+- Artist dashboard only for artists.
+- Customer features only for customers where required.
+- Verify Supabase RLS supports frontend checks.
+- Handle missing profiles and invalid roles.
+
+### Priority 4: Finish the read-only Artist Dashboard
+
+- Verify sales queries.
+- Verify earnings calculations.
+- Verify payout history.
+- Verify empty states.
+- Verify role protection.
+- Confirm artists cannot modify products or orders.
+
+### Priority 5: Complete Admin application management
+
+- Verify approval and rejection.
+- Verify admin notes.
+- Verify reviewed timestamps.
+- Verify the application list refreshes correctly.
+- Verify the approval function creates and publishes the correct artist profile.
+- Inspect rejection RPC behavior.
+
+### Priority 6: Complete approved artist account creation/invitation
+
+The current approval RPC only works for applicants who already have a customer account.
+
+It does not create or invite a new Supabase Auth user.
+
+Design a proper secure account invitation workflow later, if required.
+
+Never expose service-role credentials in the frontend.
+
+### Priority 7: Connect real products and categories
+
+- Replace temporary demo data where appropriate.
+- Connect product categories.
+- Connect product images.
+- Preserve existing product presentation.
+- Ensure `artist_id = NULL` means UniCraft-owned products.
+
+### Priority 8: Connect customer cart and wishlist
+
+- Supabase-backed cart.
+- Supabase-backed wishlist.
+- Correct user ownership.
+- Session handling.
+- Secure RLS.
+
+### Priority 9: Implement real order creation and checkout
+
+- Secure server-side price validation.
+- Secure stock validation.
+- Database transaction or RPC.
+- Correct order and order-item records.
+- Inventory updates.
+- Order status tracking.
+- Payment integration only when properly implemented.
+
+Do not trust frontend-supplied totals.
+
+### Priority 10: Complete financial and operational features
+
+- Artist earnings.
+- Commission calculations.
+- Artist payouts.
+- Shipping.
+- Delivery tracking.
+- Notifications.
+- Returns.
+- Admin reporting.
+
+### Priority 11: Security review
+
+Review:
+
+- All 29 RLS-enabled tables.
+- Table-level grants.
+- SECURITY DEFINER functions.
+- Function search paths.
+- Admin-only operations.
+- Customer data isolation.
+- Product write restrictions.
+- Order creation.
+- Earnings and payouts.
+- Service-role usage.
+
+Do not make broad permission changes without understanding their effects.
+
+### Priority 12: Final testing and GitHub
+
+- Test customer flow.
+- Test artist flow.
+- Test admin flow.
+- Test product management.
+- Test maker publishing.
+- Test order creation.
+- Test checkout.
+- Test session restoration.
+- Test RLS.
+- Run production build.
+- Commit and push only verified changes.
+
+---
+
+# 24. Development Workflow – Important Instructions
+
+I am a beginner, so explain everything in simple language.
+
+Follow these rules:
+
+1. Continue from the current project state.
+2. Do not ask me to resend code already provided in the current conversation.
+3. Review existing code before changing it.
+4. Identify problems before making changes.
+5. Work step by step.
+6. Tell me exactly which file to open and where to make changes.
+7. When a complete file replacement is necessary, provide the full ready-to-replace code.
+8. Never omit existing components or use placeholders.
+9. If another file needs modification, explain why.
+10. If SQL changes are required, provide complete SQL separately and explain it before asking me to run it.
+11. Wait for confirmation before moving to the next major step.
+12. Give commands I can copy directly into PowerShell.
+13. Do not claim a feature works until I have tested it.
+14. Do not repeat fixes that have already been completed.
+15. Keep track of completed work and remaining work.
+16. Do not make unnecessary database changes.
+17. Preserve the current visual design.
+18. Do not commit or push unverified changes.
+19. Do not change the centralized shop business model.
+20. Keep components separated into dedicated files.
+21. Avoid overwhelming me with many unrelated tasks at once.
+22. When I share an error, fix the actual reported error rather than introducing unrelated changes.
+
+---
+
+# 25. Immediate Starting Point for the Next Development Session
+
+Start by verifying the latest work from December 18.
+
+The most recent work includes:
+
+1. Maker directory connected to published `artist_profiles`.
+2. `ifratt` maker profile manually published for testing.
+3. `approve_artist_application(uuid)` updated so future approved applications automatically publish their artist profiles.
+4. `artist_profiles` schema inspected.
+5. Artist profile RLS policies inspected and confirmed suitable for current publishing controls.
+6. New `src/components/admin/MakerManagement.tsx` component provided.
+7. Instructions provided to import and render MakerManagement in `AdminView.tsx`.
+
+**First task:**
+
+Check whether the MakerManagement component and its AdminView integration are actually saved.
+
+Then run:
+
+```powershell
+npm.cmd run build
+```
+
+If the build succeeds, guide me through testing Publish and Unpublish from the Admin Dashboard.
+
+Do not redesign the site or start another feature until this is verified.
+
+---
+
+# Final Goal
+
+Build a fully functional, secure, Supabase-connected **UniCraft centralized handmade-products shop** that preserves:
+
+- My existing website design.
+- My existing code organization.
+- My centralized business model.
+- Admin-controlled product and maker management.
+- Read-only artist dashboards.
+- Secure customer shopping and checkout.
+
+Continue carefully from the existing codebase. Do not start over or undo completed work.

@@ -1,0 +1,1428 @@
+-- ================================================================
+-- UNICRAFT COMPLETE DATABASE SETUP
+-- Supabase / PostgreSQL
+--
+-- This is the complete database script, including:
+--   1. profiles and artist_applications (the original core tables)
+--   2. admin/security helpers and permissions
+--   3. artists, products, categories, images
+--   4. customer addresses and wishlist
+--   5. orders and order items
+--   6. artist earnings and payouts
+--   7. reviews, newsletter, events and registrations
+--
+-- Run this in Supabase SQL Editor on a new/empty project.
+-- If you already created the original profiles and artist_applications
+-- tables, this script uses CREATE TABLE IF NOT EXISTS and adds policies.
+--
+-- IMPORTANT:
+-- * Never put the Supabase service_role key in frontend code.
+-- * Do not allow users to choose their own role during signup.
+-- * After running this script, promote your own account to admin using
+--   the one-time SQL command in the instructions at the end.
+-- * Live checkout requires a trusted server-side function.
+-- ================================================================
+
+create extension if not exists pgcrypto;
+
+-- ----------------------------------------------------------------
+-- 1. USER PROFILES
+-- One profile for each Supabase Auth user.
+-- Roles: customer, artist, admin.
+-- ----------------------------------------------------------------
+
+create table if not exists public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  full_name text,
+  role text not null default 'customer'
+    check (role in ('customer', 'artist', 'admin')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.profiles enable row level security;
+
+-- A user can read their own profile.
+drop policy if exists "Users can view their own profile" on public.profiles;
+create policy "Users can view their own profile"
+on public.profiles
+for select
+to authenticated
+using (id = (select auth.uid()));
+
+-- ----------------------------------------------------------------
+-- 2. ARTIST APPLICATIONS
+-- Visitors/customers can submit an application.
+-- Only admins can read and review applications.
+-- ----------------------------------------------------------------
+
+create table if not exists public.artist_applications (
+  id uuid primary key default gen_random_uuid(),
+  full_name text not null,
+  email text not null,
+  phone text not null,
+  bio text,
+  specialty text,
+  portfolio_url text,
+  status text not null default 'pending'
+    check (status in ('pending', 'approved', 'rejected')),
+  admin_notes text,
+  submitted_at timestamptz not null default now(),
+  reviewed_at timestamptz
+);
+
+create index if not exists artist_applications_status_idx
+on public.artist_applications(status);
+
+create index if not exists artist_applications_submitted_idx
+on public.artist_applications(submitted_at desc);
+
+alter table public.artist_applications enable row level security;
+
+drop policy if exists "Anyone can submit a pending artist application"
+on public.artist_applications;
+create policy "Anyone can submit a pending artist application"
+on public.artist_applications
+for insert
+to anon, authenticated
+with check (
+  status = 'pending'
+  and admin_notes is null
+  and reviewed_at is null
+);
+
+-- Admin SELECT/UPDATE policies are added below after is_admin() exists.
+
+grant insert on public.artist_applications to anon, authenticated;
+
+-- ----------------------------------------------------------------
+-- 3. PROFILE AUTO-CREATION FOR NEW AUTH USERS
+-- Every new signup becomes a customer by default.
+-- Never trust role supplied by signup metadata.
+-- ----------------------------------------------------------------
+
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.profiles (id, full_name, role)
+  values (
+    new.id,
+    coalesce(new.raw_user_meta_data ->> 'full_name', ''),
+    'customer'
+  )
+  on conflict (id) do nothing;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+after insert on auth.users
+for each row execute function public.handle_new_user();
+
+-- ----------------------------------------------------------------
+-- 4. SECURITY HELPERS AND COMMON TIMESTAMP TRIGGER
+-- ----------------------------------------------------------------
+
+create or replace function public.is_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    where p.id = (select auth.uid())
+      and p.role = 'admin'
+  );
+$$;
+
+revoke all on function public.is_admin() from public;
+grant execute on function public.is_admin() to anon, authenticated;
+
+create or replace function public.set_updated_at()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+-- Admins can view all profiles and update profile roles.
+drop policy if exists "Admins can view all profiles" on public.profiles;
+create policy "Admins can view all profiles"
+on public.profiles
+for select
+to authenticated
+using ((select public.is_admin()));
+
+drop policy if exists "Admins can update profiles" on public.profiles;
+create policy "Admins can update profiles"
+on public.profiles
+for update
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select, update on public.profiles to authenticated;
+
+-- Admins can review artist applications.
+drop policy if exists "Admins can view artist applications"
+on public.artist_applications;
+create policy "Admins can view artist applications"
+on public.artist_applications
+for select
+to authenticated
+using ((select public.is_admin()));
+
+drop policy if exists "Admins can update artist applications"
+on public.artist_applications;
+create policy "Admins can update artist applications"
+on public.artist_applications
+for update
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select, update on public.artist_applications to authenticated;
+
+-- ----------------------------------------------------------------
+-- 5. REMAINING UNICRAFT TABLES AND POLICIES
+-- ----------------------------------------------------------------
+
+-- ---------------------------------------------------------------------
+-- 3. ARTIST PUBLIC PROFILES
+-- ---------------------------------------------------------------------
+
+create table if not exists public.artist_profiles (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  application_id uuid unique references public.artist_applications(id) on delete set null,
+  display_name text not null,
+  location text,
+  specialty text,
+  bio text,
+  avatar_url text,
+  cover_image_url text,
+  portfolio_url text,
+  commission_percent numeric(5,2) not null default 10.00
+    check (commission_percent >= 0 and commission_percent <= 100),
+  is_published boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists artist_profiles_published_idx
+on public.artist_profiles(is_published);
+
+drop trigger if exists artist_profiles_set_updated_at
+on public.artist_profiles;
+create trigger artist_profiles_set_updated_at
+before update on public.artist_profiles
+for each row execute function public.set_updated_at();
+
+alter table public.artist_profiles enable row level security;
+
+drop policy if exists "Public can view published artist profiles"
+on public.artist_profiles;
+create policy "Public can view published artist profiles"
+on public.artist_profiles
+for select
+to anon, authenticated
+using (is_published = true);
+
+drop policy if exists "Artists can view their own artist profile"
+on public.artist_profiles;
+create policy "Artists can view their own artist profile"
+on public.artist_profiles
+for select
+to authenticated
+using (user_id = (select auth.uid()));
+
+drop policy if exists "Admins can manage artist profiles"
+on public.artist_profiles;
+create policy "Admins can manage artist profiles"
+on public.artist_profiles
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.artist_profiles to anon, authenticated;
+grant insert, update, delete on public.artist_profiles to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 4. PRODUCT CATEGORIES
+-- ---------------------------------------------------------------------
+
+create table if not exists public.product_categories (
+  id uuid primary key default gen_random_uuid(),
+  name text not null unique,
+  slug text not null unique,
+  description text,
+  image_url text,
+  is_active boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists product_categories_set_updated_at
+on public.product_categories;
+create trigger product_categories_set_updated_at
+before update on public.product_categories
+for each row execute function public.set_updated_at();
+
+alter table public.product_categories enable row level security;
+
+drop policy if exists "Public can view active categories"
+on public.product_categories;
+create policy "Public can view active categories"
+on public.product_categories
+for select
+to anon, authenticated
+using (is_active = true);
+
+drop policy if exists "Admins can manage categories"
+on public.product_categories;
+create policy "Admins can manage categories"
+on public.product_categories
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.product_categories to anon, authenticated;
+grant insert, update, delete on public.product_categories to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 5. PRODUCTS
+-- UniCraft admins control all product listings, prices, and stock.
+-- artist_id is the collaborating artist, not a product owner account.
+-- NULL artist_id means the product belongs to UniCraft itself.
+-- ---------------------------------------------------------------------
+
+create table if not exists public.products (
+  id uuid primary key default gen_random_uuid(),
+  category_id uuid references public.product_categories(id) on delete set null,
+  artist_id uuid references public.artist_profiles(user_id) on delete set null,
+  created_by uuid references public.profiles(id) on delete set null,
+  name text not null,
+  slug text not null unique,
+  description text,
+  price numeric(12,2) not null check (price >= 0),
+  compare_at_price numeric(12,2) check (
+    compare_at_price is null or compare_at_price >= price
+  ),
+  stock_quantity integer not null default 0 check (stock_quantity >= 0),
+  status text not null default 'draft'
+    check (status in ('draft', 'active', 'archived')),
+  is_featured boolean not null default false,
+  is_handmade boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists products_category_idx on public.products(category_id);
+create index if not exists products_artist_idx on public.products(artist_id);
+create index if not exists products_status_idx on public.products(status);
+create index if not exists products_featured_idx on public.products(is_featured);
+
+drop trigger if exists products_set_updated_at on public.products;
+create trigger products_set_updated_at
+before update on public.products
+for each row execute function public.set_updated_at();
+
+alter table public.products enable row level security;
+
+drop policy if exists "Public can view active products" on public.products;
+create policy "Public can view active products"
+on public.products
+for select
+to anon, authenticated
+using (status = 'active');
+
+drop policy if exists "Artists can view their assigned products" on public.products;
+create policy "Artists can view their assigned products"
+on public.products
+for select
+to authenticated
+using (artist_id = (select auth.uid()));
+
+drop policy if exists "Admins can manage products" on public.products;
+create policy "Admins can manage products"
+on public.products
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.products to anon, authenticated;
+grant insert, update, delete on public.products to authenticated;
+
+-- Product image gallery. The first image can be used as the card image.
+create table if not exists public.product_images (
+  id uuid primary key default gen_random_uuid(),
+  product_id uuid not null references public.products(id) on delete cascade,
+  image_url text not null,
+  alt_text text,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists product_images_product_idx
+on public.product_images(product_id, sort_order);
+
+alter table public.product_images enable row level security;
+
+drop policy if exists "Public can view images of active products"
+on public.product_images;
+create policy "Public can view images of active products"
+on public.product_images
+for select
+to anon, authenticated
+using (
+  exists (
+    select 1 from public.products p
+    where p.id = product_id and p.status = 'active'
+  )
+);
+
+drop policy if exists "Artists can view images of assigned products"
+on public.product_images;
+create policy "Artists can view images of assigned products"
+on public.product_images
+for select
+to authenticated
+using (
+  exists (
+    select 1 from public.products p
+    where p.id = product_id and p.artist_id = (select auth.uid())
+  )
+);
+
+drop policy if exists "Admins can manage product images"
+on public.product_images;
+create policy "Admins can manage product images"
+on public.product_images
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.product_images to anon, authenticated;
+grant insert, update, delete on public.product_images to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 6. CUSTOMER ADDRESSES
+-- ---------------------------------------------------------------------
+
+create table if not exists public.customer_addresses (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  recipient_name text not null,
+  phone text not null,
+  address_line text not null,
+  area text,
+  city text not null,
+  postal_code text,
+  is_default boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists customer_addresses_user_idx
+on public.customer_addresses(user_id);
+
+drop trigger if exists customer_addresses_set_updated_at
+on public.customer_addresses;
+create trigger customer_addresses_set_updated_at
+before update on public.customer_addresses
+for each row execute function public.set_updated_at();
+
+alter table public.customer_addresses enable row level security;
+
+drop policy if exists "Customers manage their own addresses"
+on public.customer_addresses;
+create policy "Customers manage their own addresses"
+on public.customer_addresses
+for all
+to authenticated
+using (user_id = (select auth.uid()))
+with check (user_id = (select auth.uid()));
+
+grant select, insert, update, delete on public.customer_addresses to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 7. WISHLIST
+-- ---------------------------------------------------------------------
+
+create table if not exists public.wishlist_items (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  product_id uuid not null references public.products(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (user_id, product_id)
+);
+
+create index if not exists wishlist_items_user_idx
+on public.wishlist_items(user_id);
+
+alter table public.wishlist_items enable row level security;
+
+drop policy if exists "Customers manage their own wishlist"
+on public.wishlist_items;
+create policy "Customers manage their own wishlist"
+on public.wishlist_items
+for all
+to authenticated
+using (user_id = (select auth.uid()))
+with check (user_id = (select auth.uid()));
+
+grant select, insert, update, delete on public.wishlist_items to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 8. ORDERS
+-- Order creation and payment must be performed by a trusted server-side
+-- checkout function/Edge Function, not by trusting browser-supplied totals.
+-- ---------------------------------------------------------------------
+
+create table if not exists public.orders (
+  id uuid primary key default gen_random_uuid(),
+  order_number text not null unique,
+  customer_id uuid not null references auth.users(id) on delete restrict,
+  status text not null default 'placed'
+    check (status in (
+      'placed', 'confirmed', 'processing', 'shipped',
+      'delivered', 'cancelled', 'refunded'
+    )),
+  payment_method text not null
+    check (payment_method in ('cod', 'bkash', 'nagad', 'card', 'other')),
+  payment_status text not null default 'pending'
+    check (payment_status in ('pending', 'paid', 'failed', 'refunded')),
+  subtotal numeric(12,2) not null check (subtotal >= 0),
+  shipping_fee numeric(12,2) not null default 0 check (shipping_fee >= 0),
+  discount_amount numeric(12,2) not null default 0 check (discount_amount >= 0),
+  total numeric(12,2) not null check (total >= 0),
+  recipient_name text not null,
+  phone text not null,
+  delivery_address text not null,
+  area text,
+  city text not null,
+  postal_code text,
+  customer_note text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists orders_customer_idx on public.orders(customer_id);
+create index if not exists orders_status_idx on public.orders(status);
+create index if not exists orders_created_idx on public.orders(created_at desc);
+
+drop trigger if exists orders_set_updated_at on public.orders;
+create trigger orders_set_updated_at
+before update on public.orders
+for each row execute function public.set_updated_at();
+
+alter table public.orders enable row level security;
+
+drop policy if exists "Customers can view their own orders" on public.orders;
+create policy "Customers can view their own orders"
+on public.orders
+for select
+to authenticated
+using (customer_id = (select auth.uid()));
+
+drop policy if exists "Admins can manage orders" on public.orders;
+create policy "Admins can manage orders"
+on public.orders
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.orders to authenticated;
+grant insert, update, delete on public.orders to authenticated;
+
+-- Order lines preserve the product name and price at purchase time.
+create table if not exists public.order_items (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders(id) on delete cascade,
+  product_id uuid references public.products(id) on delete set null,
+  artist_id uuid references public.artist_profiles(user_id) on delete set null,
+  product_name text not null,
+  unit_price numeric(12,2) not null check (unit_price >= 0),
+  quantity integer not null check (quantity > 0),
+  line_total numeric(12,2) not null check (line_total >= 0),
+  commission_percent numeric(5,2) not null default 0
+    check (commission_percent >= 0 and commission_percent <= 100),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists order_items_order_idx on public.order_items(order_id);
+create index if not exists order_items_artist_idx on public.order_items(artist_id);
+
+alter table public.order_items enable row level security;
+
+drop policy if exists "Customers can view their own order items"
+on public.order_items;
+create policy "Customers can view their own order items"
+on public.order_items
+for select
+to authenticated
+using (
+  exists (
+    select 1 from public.orders o
+    where o.id = order_id and o.customer_id = (select auth.uid())
+  )
+);
+
+drop policy if exists "Artists can view their own sold order items"
+on public.order_items;
+create policy "Artists can view their own sold order items"
+on public.order_items
+for select
+to authenticated
+using (artist_id = (select auth.uid()));
+
+drop policy if exists "Admins can manage order items"
+on public.order_items;
+create policy "Admins can manage order items"
+on public.order_items
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.order_items to authenticated;
+grant insert, update, delete on public.order_items to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 9. ARTIST EARNINGS AND PAYOUT HISTORY
+-- Only UniCraft/admin-side trusted processes should create or change these.
+-- Artists can read only their own records.
+-- ---------------------------------------------------------------------
+
+create table if not exists public.artist_earnings (
+  id uuid primary key default gen_random_uuid(),
+  artist_id uuid not null references public.artist_profiles(user_id) on delete restrict,
+  order_item_id uuid unique references public.order_items(id) on delete set null,
+  gross_amount numeric(12,2) not null check (gross_amount >= 0),
+  platform_fee numeric(12,2) not null default 0 check (platform_fee >= 0),
+  net_amount numeric(12,2) not null check (net_amount >= 0),
+  status text not null default 'pending'
+    check (status in ('pending', 'available', 'paid', 'void')),
+  earned_at timestamptz not null default now(),
+  paid_at timestamptz,
+  admin_note text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists artist_earnings_artist_idx
+on public.artist_earnings(artist_id, earned_at desc);
+
+alter table public.artist_earnings enable row level security;
+
+drop policy if exists "Artists can view their own earnings"
+on public.artist_earnings;
+create policy "Artists can view their own earnings"
+on public.artist_earnings
+for select
+to authenticated
+using (artist_id = (select auth.uid()));
+
+drop policy if exists "Admins can manage artist earnings"
+on public.artist_earnings;
+create policy "Admins can manage artist earnings"
+on public.artist_earnings
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.artist_earnings to authenticated;
+grant insert, update, delete on public.artist_earnings to authenticated;
+
+create table if not exists public.artist_payouts (
+  id uuid primary key default gen_random_uuid(),
+  artist_id uuid not null references public.artist_profiles(user_id) on delete restrict,
+  amount numeric(12,2) not null check (amount > 0),
+  status text not null default 'pending'
+    check (status in ('pending', 'processing', 'paid', 'rejected')),
+  payout_method text,
+  payout_reference text,
+  admin_note text,
+  requested_at timestamptz not null default now(),
+  processed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists artist_payouts_artist_idx
+on public.artist_payouts(artist_id, requested_at desc);
+
+alter table public.artist_payouts enable row level security;
+
+drop policy if exists "Artists can view their own payouts"
+on public.artist_payouts;
+create policy "Artists can view their own payouts"
+on public.artist_payouts
+for select
+to authenticated
+using (artist_id = (select auth.uid()));
+
+drop policy if exists "Admins can manage artist payouts"
+on public.artist_payouts;
+create policy "Admins can manage artist payouts"
+on public.artist_payouts
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.artist_payouts to authenticated;
+grant insert, update, delete on public.artist_payouts to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 10. PRODUCT REVIEWS
+-- Customer reviews start as pending; admins moderate them.
+-- ---------------------------------------------------------------------
+
+create table if not exists public.product_reviews (
+  id uuid primary key default gen_random_uuid(),
+  product_id uuid not null references public.products(id) on delete cascade,
+  customer_id uuid not null references auth.users(id) on delete cascade,
+  rating integer not null check (rating between 1 and 5),
+  review_text text,
+  status text not null default 'pending'
+    check (status in ('pending', 'approved', 'rejected')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (product_id, customer_id)
+);
+
+create index if not exists product_reviews_product_idx
+on public.product_reviews(product_id, status);
+
+drop trigger if exists product_reviews_set_updated_at
+on public.product_reviews;
+create trigger product_reviews_set_updated_at
+before update on public.product_reviews
+for each row execute function public.set_updated_at();
+
+alter table public.product_reviews enable row level security;
+
+drop policy if exists "Public can view approved reviews"
+on public.product_reviews;
+create policy "Public can view approved reviews"
+on public.product_reviews
+for select
+to anon, authenticated
+using (status = 'approved');
+
+drop policy if exists "Customers can view their own reviews"
+on public.product_reviews;
+create policy "Customers can view their own reviews"
+on public.product_reviews
+for select
+to authenticated
+using (customer_id = (select auth.uid()));
+
+drop policy if exists "Customers can submit their own reviews"
+on public.product_reviews;
+create policy "Customers can submit their own reviews"
+on public.product_reviews
+for insert
+to authenticated
+with check (
+  customer_id = (select auth.uid())
+  and status = 'pending'
+);
+
+drop policy if exists "Admins can manage reviews"
+on public.product_reviews;
+create policy "Admins can manage reviews"
+on public.product_reviews
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select, insert on public.product_reviews to authenticated;
+grant select on public.product_reviews to anon;
+grant update, delete on public.product_reviews to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 11. NEWSLETTER SUBSCRIBERS
+-- Public visitors may subscribe. Only admins may view/manage the list.
+-- ---------------------------------------------------------------------
+
+create table if not exists public.newsletter_subscribers (
+  id uuid primary key default gen_random_uuid(),
+  email text not null,
+  is_active boolean not null default true,
+  subscribed_at timestamptz not null default now(),
+  unsubscribed_at timestamptz
+);
+
+create unique index if not exists newsletter_subscribers_email_lower_idx
+on public.newsletter_subscribers(lower(email));
+
+alter table public.newsletter_subscribers enable row level security;
+
+drop policy if exists "Visitors can subscribe to newsletter"
+on public.newsletter_subscribers;
+create policy "Visitors can subscribe to newsletter"
+on public.newsletter_subscribers
+for insert
+to anon, authenticated
+with check (is_active = true and unsubscribed_at is null);
+
+drop policy if exists "Admins can view newsletter subscribers"
+on public.newsletter_subscribers;
+create policy "Admins can view newsletter subscribers"
+on public.newsletter_subscribers
+for select
+to authenticated
+using ((select public.is_admin()));
+
+drop policy if exists "Admins can manage newsletter subscribers"
+on public.newsletter_subscribers;
+create policy "Admins can manage newsletter subscribers"
+on public.newsletter_subscribers
+for update
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant insert on public.newsletter_subscribers to anon, authenticated;
+grant select, update on public.newsletter_subscribers to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 12. EVENTS
+-- ---------------------------------------------------------------------
+
+create table if not exists public.events (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  slug text not null unique,
+  description text,
+  image_url text,
+  venue text,
+  city text,
+  starts_at timestamptz,
+  ends_at timestamptz,
+  status text not null default 'draft'
+    check (status in ('draft', 'published', 'cancelled', 'completed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists events_set_updated_at on public.events;
+create trigger events_set_updated_at
+before update on public.events
+for each row execute function public.set_updated_at();
+
+alter table public.events enable row level security;
+
+drop policy if exists "Public can view published events" on public.events;
+create policy "Public can view published events"
+on public.events
+for select
+to anon, authenticated
+using (status = 'published');
+
+drop policy if exists "Admins can manage events" on public.events;
+create policy "Admins can manage events"
+on public.events
+for all
+to authenticated
+using ((select public.is_admin()))
+with check ((select public.is_admin()));
+
+grant select on public.events to anon, authenticated;
+grant insert, update, delete on public.events to authenticated;
+
+create table if not exists public.event_registrations (
+  id uuid primary key default gen_random_uuid(),
+  event_id uuid not null references public.events(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  registered_at timestamptz not null default now(),
+  unique (event_id, user_id)
+);
+
+alter table public.event_registrations enable row level security;
+
+drop policy if exists "Users manage their own event registrations"
+on public.event_registrations;
+create policy "Users manage their own event registrations"
+on public.event_registrations
+for all
+to authenticated
+using (user_id = (select auth.uid()))
+with check (user_id = (select auth.uid()));
+
+drop policy if exists "Admins can view event registrations"
+on public.event_registrations;
+create policy "Admins can view event registrations"
+on public.event_registrations
+for select
+to authenticated
+using ((select public.is_admin()));
+
+grant select, insert, delete on public.event_registrations to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 13. USEFUL READ-ONLY ARTIST SUMMARY VIEW
+-- Uses security_invoker so underlying table RLS policies remain effective.
+-- ---------------------------------------------------------------------
+
+create or replace view public.artist_sales_summary
+with (security_invoker = true)
+as
+select
+  oi.artist_id,
+  count(distinct oi.order_id) as order_count,
+  coalesce(sum(oi.quantity), 0) as units_sold,
+  coalesce(sum(oi.line_total), 0) as gross_sales
+from public.order_items oi
+where oi.artist_id is not null
+group by oi.artist_id;
+
+grant select on public.artist_sales_summary to authenticated;
+
+-- ---------------------------------------------------------------------
+-- 14. IMPORTANT SECURITY NOTES
+-- ---------------------------------------------------------------------
+-- 1. Never put a Supabase service_role key in Vite/frontend code.
+-- 2. Artists have SELECT access only to their own artist profile,
+--    assigned products, order-item sales rows, earnings, and payouts.
+-- 3. Artists cannot insert/update/delete products, prices, stock, orders,
+--    earnings, or payout records.
+-- 4. Customers cannot create orders by directly inserting browser-supplied
+--    prices/totals. Implement checkout through a trusted Edge Function or
+--    carefully validated SECURITY DEFINER RPC before enabling live orders.
+-- 5. Approval of an application does not itself create an Auth account.
+--    An admin must create/invite the artist account, set profiles.role
+--    to 'artist', then create the matching artist_profiles row.
+-- 6. Your existing trigger creates every newly signed-up user as customer.
+--    Do not accept role from signup metadata or browser input.
+
+
+-- ================================================================
+-- FINAL SETUP: MAKE YOUR OWN ACCOUNT AN ADMIN
+-- ================================================================
+--
+-- 1. First create/sign up your own account through Supabase Auth.
+-- 2. In Supabase Dashboard -> Authentication -> Users, copy your user's
+--    UUID (NOT your email).
+-- 3. Replace YOUR_AUTH_USER_UUID below with that UUID and run this
+--    separately after the full script succeeds:
+--
+-- update public.profiles
+-- set role = 'admin', updated_at = now()
+-- where id = 'YOUR_AUTH_USER_UUID';
+--
+-- 4. Sign out and sign in again so the app reloads the updated role.
+--
+-- Do not leave the placeholder UUID unchanged and do not promote
+-- arbitrary users to admin.
+
+-- ================================================================
+-- BUSINESS WORKFLOW NOTES
+-- ================================================================
+--
+-- ARTIST APPLICATION:
+-- Visitor submits artist_applications row with status='pending'.
+-- Admin reviews it. Approval alone does not create an Auth account.
+-- Admin then invites/creates the artist Auth user, ensures the matching
+-- profiles.role is 'artist', and inserts artist_profiles row.
+--
+-- PRODUCTS:
+-- Products are managed by UniCraft admins. A NULL artist_id means the
+-- product is made/owned by UniCraft. A non-NULL artist_id links it to
+-- an approved collaborating artist.
+--
+-- ARTIST DASHBOARD:
+-- Artists receive read-only access to their own artist profile, assigned
+-- products, their order item sales, earnings and payout history.
+-- They cannot insert/update/delete products, prices, stock or orders.
+--
+-- CHECKOUT:
+-- Do not insert an order using prices/totals trusted from the browser.
+-- Implement checkout using a trusted Supabase Edge Function or carefully
+-- validated server-side function. It must re-read product prices and
+-- stock, calculate totals, reserve/decrement stock safely, create the
+-- order and order_items, and handle payment verification.
+--
+-- PAYOUTS:
+-- Earnings and payouts should be generated/updated by trusted admin-side
+-- processes after an order reaches the appropriate paid/delivered state.
+-- Do not let artists edit their own earnings or payout status.
+--
+-- STORAGE:
+-- Product/artist image URLs are stored in the tables. Create Supabase
+-- Storage buckets and Storage policies separately if you want uploads.
+--
+-- DEMO DATA:
+-- This script intentionally inserts no fake products, customers,
+-- applications, orders, sales, earnings, or payouts.
+-- ================================================================
+
+-- ================================================================
+-- 15. CARTS AND CART ITEMS
+-- Optional persistent carts. The current frontend may keep using
+-- localStorage until cart synchronization is implemented.
+-- ================================================================
+
+create table if not exists public.carts (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  status text not null default 'active'
+    check (status in ('active', 'converted', 'abandoned')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create unique index if not exists carts_one_active_per_user_idx
+on public.carts(user_id) where status = 'active';
+
+create table if not exists public.cart_items (
+  id uuid primary key default gen_random_uuid(),
+  cart_id uuid not null references public.carts(id) on delete cascade,
+  product_id uuid not null references public.products(id) on delete cascade,
+  quantity integer not null check (quantity > 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (cart_id, product_id)
+);
+
+create index if not exists cart_items_cart_idx on public.cart_items(cart_id);
+
+drop trigger if exists carts_set_updated_at on public.carts;
+create trigger carts_set_updated_at before update on public.carts
+for each row execute function public.set_updated_at();
+drop trigger if exists cart_items_set_updated_at on public.cart_items;
+create trigger cart_items_set_updated_at before update on public.cart_items
+for each row execute function public.set_updated_at();
+
+alter table public.carts enable row level security;
+alter table public.cart_items enable row level security;
+
+drop policy if exists "Users manage their own carts" on public.carts;
+create policy "Users manage their own carts" on public.carts
+for all to authenticated
+using (user_id = (select auth.uid()))
+with check (user_id = (select auth.uid()));
+
+drop policy if exists "Users manage items in their own carts" on public.cart_items;
+create policy "Users manage items in their own carts" on public.cart_items
+for all to authenticated
+using (exists (select 1 from public.carts c
+  where c.id = cart_id and c.user_id = (select auth.uid())))
+with check (exists (select 1 from public.carts c
+  where c.id = cart_id and c.user_id = (select auth.uid())));
+
+grant select, insert, update, delete on public.carts, public.cart_items to authenticated;
+
+-- ================================================================
+-- 16. SHIPPING METHODS
+-- ================================================================
+
+create table if not exists public.shipping_methods (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  description text,
+  fee numeric(12,2) not null default 0 check (fee >= 0),
+  estimated_days_min integer check (estimated_days_min is null or estimated_days_min >= 0),
+  estimated_days_max integer check (estimated_days_max is null or estimated_days_max >= 0),
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (estimated_days_min is null or estimated_days_max is null or estimated_days_max >= estimated_days_min)
+);
+
+drop trigger if exists shipping_methods_set_updated_at on public.shipping_methods;
+create trigger shipping_methods_set_updated_at before update on public.shipping_methods
+for each row execute function public.set_updated_at();
+alter table public.shipping_methods enable row level security;
+
+drop policy if exists "Public can view active shipping methods" on public.shipping_methods;
+create policy "Public can view active shipping methods" on public.shipping_methods
+for select to anon, authenticated using (is_active = true);
+drop policy if exists "Admins manage shipping methods" on public.shipping_methods;
+create policy "Admins manage shipping methods" on public.shipping_methods
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select on public.shipping_methods to anon, authenticated;
+grant insert, update, delete on public.shipping_methods to authenticated;
+
+-- ================================================================
+-- 17. SHIPMENTS
+-- ================================================================
+
+create table if not exists public.shipments (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null unique references public.orders(id) on delete cascade,
+  shipping_method_id uuid references public.shipping_methods(id) on delete set null,
+  courier_name text,
+  tracking_number text,
+  tracking_url text,
+  status text not null default 'pending'
+    check (status in ('pending', 'packed', 'shipped', 'in_transit', 'delivered', 'failed', 'returned')),
+  shipped_at timestamptz,
+  delivered_at timestamptz,
+  admin_note text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists shipments_status_idx on public.shipments(status);
+drop trigger if exists shipments_set_updated_at on public.shipments;
+create trigger shipments_set_updated_at before update on public.shipments
+for each row execute function public.set_updated_at();
+alter table public.shipments enable row level security;
+
+drop policy if exists "Customers can view shipments for their orders" on public.shipments;
+create policy "Customers can view shipments for their orders" on public.shipments
+for select to authenticated using (exists (
+  select 1 from public.orders o where o.id = order_id and o.customer_id = (select auth.uid())
+));
+drop policy if exists "Admins manage shipments" on public.shipments;
+create policy "Admins manage shipments" on public.shipments
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select on public.shipments to authenticated;
+grant insert, update, delete on public.shipments to authenticated;
+
+-- ================================================================
+-- 18. ORDER STATUS HISTORY
+-- ================================================================
+
+create table if not exists public.order_status_history (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders(id) on delete cascade,
+  old_status text,
+  new_status text not null,
+  note text,
+  changed_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists order_status_history_order_idx
+on public.order_status_history(order_id, created_at desc);
+alter table public.order_status_history enable row level security;
+
+drop policy if exists "Customers can view their order status history" on public.order_status_history;
+create policy "Customers can view their order status history" on public.order_status_history
+for select to authenticated using (exists (
+  select 1 from public.orders o where o.id = order_id and o.customer_id = (select auth.uid())
+));
+drop policy if exists "Admins manage order status history" on public.order_status_history;
+create policy "Admins manage order status history" on public.order_status_history
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select on public.order_status_history to authenticated;
+grant insert, update, delete on public.order_status_history to authenticated;
+
+-- ================================================================
+-- 19. PAYMENT TRANSACTIONS
+-- Never store card numbers, CVV, PINs, passwords, or mobile-wallet PINs.
+-- Store only provider references and non-sensitive transaction metadata.
+-- ================================================================
+
+create table if not exists public.payment_transactions (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders(id) on delete cascade,
+  provider text not null,
+  provider_transaction_id text,
+  amount numeric(12,2) not null check (amount >= 0),
+  currency text not null default 'BDT',
+  status text not null default 'pending'
+    check (status in ('pending', 'successful', 'failed', 'refunded')),
+  provider_response jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists payment_transactions_order_idx
+on public.payment_transactions(order_id);
+drop trigger if exists payment_transactions_set_updated_at on public.payment_transactions;
+create trigger payment_transactions_set_updated_at before update on public.payment_transactions
+for each row execute function public.set_updated_at();
+alter table public.payment_transactions enable row level security;
+
+drop policy if exists "Customers can view payment records for their orders" on public.payment_transactions;
+create policy "Customers can view payment records for their orders" on public.payment_transactions
+for select to authenticated using (exists (
+  select 1 from public.orders o where o.id = order_id and o.customer_id = (select auth.uid())
+));
+drop policy if exists "Admins manage payment transactions" on public.payment_transactions;
+create policy "Admins manage payment transactions" on public.payment_transactions
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select on public.payment_transactions to authenticated;
+grant insert, update, delete on public.payment_transactions to authenticated;
+
+-- ================================================================
+-- 20. INVENTORY MOVEMENTS
+-- Audit trail for stock changes. Admins only; artists cannot edit stock.
+-- ================================================================
+
+create table if not exists public.inventory_movements (
+  id uuid primary key default gen_random_uuid(),
+  product_id uuid not null references public.products(id) on delete restrict,
+  quantity_change integer not null check (quantity_change <> 0),
+  reason text not null
+    check (reason in ('restock', 'sale', 'return', 'damage', 'correction', 'other')),
+  reference_id uuid,
+  note text,
+  changed_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists inventory_movements_product_idx
+on public.inventory_movements(product_id, created_at desc);
+alter table public.inventory_movements enable row level security;
+
+drop policy if exists "Admins manage inventory movements" on public.inventory_movements;
+create policy "Admins manage inventory movements" on public.inventory_movements
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select, insert, update, delete on public.inventory_movements to authenticated;
+
+-- ================================================================
+-- 21. COUPONS AND DISCOUNT REDEMPTIONS
+-- ================================================================
+
+create table if not exists public.coupons (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  description text,
+  discount_type text not null check (discount_type in ('percentage', 'fixed')),
+  discount_value numeric(12,2) not null check (discount_value > 0),
+  minimum_order_amount numeric(12,2) not null default 0 check (minimum_order_amount >= 0),
+  maximum_discount_amount numeric(12,2) check (maximum_discount_amount is null or maximum_discount_amount >= 0),
+  usage_limit integer check (usage_limit is null or usage_limit > 0),
+  per_customer_limit integer check (per_customer_limit is null or per_customer_limit > 0),
+  starts_at timestamptz,
+  expires_at timestamptz,
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (discount_type <> 'percentage' or discount_value <= 100),
+  check (starts_at is null or expires_at is null or expires_at > starts_at)
+);
+
+create index if not exists coupons_active_idx on public.coupons(is_active, starts_at, expires_at);
+drop trigger if exists coupons_set_updated_at on public.coupons;
+create trigger coupons_set_updated_at before update on public.coupons
+for each row execute function public.set_updated_at();
+alter table public.coupons enable row level security;
+
+drop policy if exists "Public can view active coupons" on public.coupons;
+create policy "Public can view active coupons" on public.coupons
+for select to anon, authenticated using (is_active = true);
+drop policy if exists "Admins manage coupons" on public.coupons;
+create policy "Admins manage coupons" on public.coupons
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select on public.coupons to anon, authenticated;
+grant insert, update, delete on public.coupons to authenticated;
+
+create table if not exists public.coupon_redemptions (
+  id uuid primary key default gen_random_uuid(),
+  coupon_id uuid not null references public.coupons(id) on delete restrict,
+  user_id uuid not null references auth.users(id) on delete restrict,
+  order_id uuid not null unique references public.orders(id) on delete restrict,
+  discount_amount numeric(12,2) not null check (discount_amount >= 0),
+  redeemed_at timestamptz not null default now()
+);
+
+create index if not exists coupon_redemptions_coupon_idx
+on public.coupon_redemptions(coupon_id, user_id);
+alter table public.coupon_redemptions enable row level security;
+
+drop policy if exists "Customers can view their coupon redemptions" on public.coupon_redemptions;
+create policy "Customers can view their coupon redemptions" on public.coupon_redemptions
+for select to authenticated using (user_id = (select auth.uid()));
+drop policy if exists "Admins manage coupon redemptions" on public.coupon_redemptions;
+create policy "Admins manage coupon redemptions" on public.coupon_redemptions
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select on public.coupon_redemptions to authenticated;
+grant insert, update, delete on public.coupon_redemptions to authenticated;
+
+-- ================================================================
+-- 22. RETURN / REFUND REQUESTS
+-- Customer can submit and read own requests; only admins can process them.
+-- ================================================================
+
+create table if not exists public.return_requests (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references public.orders(id) on delete restrict,
+  customer_id uuid not null references auth.users(id) on delete restrict,
+  reason text not null,
+  details text,
+  status text not null default 'requested'
+    check (status in ('requested', 'approved', 'rejected', 'received', 'refunded', 'closed')),
+  admin_note text,
+  requested_at timestamptz not null default now(),
+  reviewed_at timestamptz,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists return_requests_order_idx on public.return_requests(order_id);
+create index if not exists return_requests_customer_idx on public.return_requests(customer_id);
+drop trigger if exists return_requests_set_updated_at on public.return_requests;
+create trigger return_requests_set_updated_at before update on public.return_requests
+for each row execute function public.set_updated_at();
+alter table public.return_requests enable row level security;
+
+drop policy if exists "Customers can view their own return requests" on public.return_requests;
+create policy "Customers can view their own return requests" on public.return_requests
+for select to authenticated using (customer_id = (select auth.uid()));
+drop policy if exists "Customers can submit return requests for their orders" on public.return_requests;
+create policy "Customers can submit return requests for their orders" on public.return_requests
+for insert to authenticated with check (
+  customer_id = (select auth.uid()) and status = 'requested' and admin_note is null and reviewed_at is null
+  and exists (select 1 from public.orders o where o.id = order_id and o.customer_id = (select auth.uid()))
+);
+drop policy if exists "Admins manage return requests" on public.return_requests;
+create policy "Admins manage return requests" on public.return_requests
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select, insert on public.return_requests to authenticated;
+grant update, delete on public.return_requests to authenticated;
+
+-- ================================================================
+-- 23. CONTACT MESSAGES
+-- ================================================================
+
+create table if not exists public.contact_messages (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  email text not null,
+  subject text,
+  message text not null,
+  status text not null default 'new'
+    check (status in ('new', 'in_progress', 'resolved', 'spam')),
+  admin_note text,
+  submitted_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists contact_messages_status_idx
+on public.contact_messages(status, submitted_at desc);
+drop trigger if exists contact_messages_set_updated_at on public.contact_messages;
+create trigger contact_messages_set_updated_at before update on public.contact_messages
+for each row execute function public.set_updated_at();
+alter table public.contact_messages enable row level security;
+
+drop policy if exists "Visitors can submit contact messages" on public.contact_messages;
+create policy "Visitors can submit contact messages" on public.contact_messages
+for insert to anon, authenticated with check (status = 'new' and admin_note is null);
+drop policy if exists "Admins manage contact messages" on public.contact_messages;
+create policy "Admins manage contact messages" on public.contact_messages
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant insert on public.contact_messages to anon, authenticated;
+grant select, update, delete on public.contact_messages to authenticated;
+
+-- ================================================================
+-- 24. USER NOTIFICATIONS
+-- ================================================================
+
+create table if not exists public.notifications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  title text not null,
+  body text,
+  notification_type text not null default 'general',
+  related_table text,
+  related_id uuid,
+  is_read boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists notifications_user_idx
+on public.notifications(user_id, created_at desc);
+alter table public.notifications enable row level security;
+
+drop policy if exists "Users can view their own notifications" on public.notifications;
+create policy "Users can view their own notifications" on public.notifications
+for select to authenticated using (user_id = (select auth.uid()));
+drop policy if exists "Users can mark their own notifications read" on public.notifications;
+create policy "Users can mark their own notifications read" on public.notifications
+for update to authenticated using (user_id = (select auth.uid()))
+with check (user_id = (select auth.uid()));
+drop policy if exists "Admins manage notifications" on public.notifications;
+create policy "Admins manage notifications" on public.notifications
+for all to authenticated using ((select public.is_admin()))
+with check ((select public.is_admin()));
+grant select, update on public.notifications to authenticated;
+grant insert, delete on public.notifications to authenticated;
+
+-- ================================================================
+-- 25. ADMIN AUDIT LOGS
+-- Append-only from the normal application role; admins can read/insert.
+-- For stronger immutability, write these only from trusted server code.
+-- ================================================================
+
+create table if not exists public.admin_audit_logs (
+  id uuid primary key default gen_random_uuid(),
+  admin_id uuid references public.profiles(id) on delete set null,
+  action text not null,
+  target_table text,
+  target_id uuid,
+  details jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists admin_audit_logs_created_idx
+on public.admin_audit_logs(created_at desc);
+alter table public.admin_audit_logs enable row level security;
+
+drop policy if exists "Admins can view audit logs" on public.admin_audit_logs;
+create policy "Admins can view audit logs" on public.admin_audit_logs
+for select to authenticated using ((select public.is_admin()));
+drop policy if exists "Admins can insert audit logs" on public.admin_audit_logs;
+create policy "Admins can insert audit logs" on public.admin_audit_logs
+for insert to authenticated with check (
+  (select public.is_admin()) and (admin_id is null or admin_id = (select auth.uid()))
+);
+grant select, insert on public.admin_audit_logs to authenticated;
+
+-- ================================================================
+-- 26. FINAL SECURITY / WORKFLOW REMINDERS
+-- ================================================================
+-- UniCraft is one centralized shop, not a self-service multi-vendor site.
+-- Admins manage product listings, prices, stock, orders, shipping,
+-- applications, earnings and payouts. Artists have read-only access to
+-- their own profile, assigned product details, sold order items, earnings
+-- and payout history. Customers can access only their own private records.
+--
+-- IMPORTANT: RLS is not a replacement for trusted checkout logic.
+-- Create orders, order items, payment transaction updates, coupon
+-- redemptions, inventory movements, stock deductions, earnings and
+-- payouts from a Supabase Edge Function or another trusted server process.
+-- Never expose the service_role key in the React/Vite frontend.
+-- Never store payment card numbers, CVV, bKash PINs, or Nagad PINs.
+--
+-- To make your own account an admin, first sign up, copy its Auth user UUID,
+-- then run separately (replace the placeholder):
+-- update public.profiles
+-- set role = 'admin', updated_at = now()
+-- where id = 'YOUR_AUTH_USER_UUID';
+--
+-- This script creates schema only. It does not insert fake products,
+-- customers, orders, payments, applications, earnings, or payouts.
+-- ================================================================
